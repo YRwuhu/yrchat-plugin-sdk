@@ -1,6 +1,6 @@
 # YRChat Plugin SDK
 
-This repository contains `@yrchat/plugin-vite`, the browser-side `@yrchat/plugin-sdk`, and the `yrchat-plugin-sdk` Rust crate.
+This repository contains `@yrchat/plugin-vite`, the browser-side `@yrchat/plugin-sdk`, and the `yrchat-plugin-sdk` Rust crate. They share the `wit/yrchat-plugin.wit` contract used by YRChat 0.5.x: plugin components exchange CBOR values through WIT, while host effects use typed WIT requests and results.
 
 Plugin UIs use the separate `@yrchat/plugin-sdk` package instead of depending on Tauri APIs directly:
 

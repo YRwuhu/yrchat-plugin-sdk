@@ -1,6 +1,6 @@
 {
   "name": "@yrchat/plugin-sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Typed host bridge for YRChat plugin UIs",
   "license": "MIT",
   "type": "module",

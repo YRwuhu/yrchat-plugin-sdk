@@ -14,6 +14,7 @@ export interface PluginClientOptions {
 
 export interface PluginClient {
   invoke<T>(operation: string, payload?: PluginPayload): Promise<T>;
+  publishMessage(text: string, emotion?: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -42,13 +43,22 @@ export function createPluginClient(
 ): PluginClient {
   validatePluginId(pluginId);
 
+  const invoke = async <T>(operation: string, payload: PluginPayload = {}): Promise<T> => {
+    if (!operation.trim()) throw new Error('Plugin operation must not be empty');
+    if (hasTauriHost()) {
+      return tauriInvoke<T>('invoke_plugin', { pluginId, operation, payload });
+    }
+    return options.fallback?.invoke<T>(operation, payload) ?? unavailable();
+  };
+
   return {
-    async invoke<T>(operation: string, payload: PluginPayload = {}): Promise<T> {
-      if (!operation.trim()) throw new Error('Plugin operation must not be empty');
-      if (hasTauriHost()) {
-        return tauriInvoke<T>('invoke_plugin', { pluginId, operation, payload });
-      }
-      return options.fallback?.invoke<T>(operation, payload) ?? unavailable();
+    invoke,
+
+    async publishMessage(text: string, emotion = '正常'): Promise<void> {
+      const message = text.trim();
+      if (!message) throw new Error('Dialog message must not be empty');
+      if (message.length > 500) throw new Error('Dialog message must be 500 characters or fewer');
+      await invoke<void>('publish_dialog_message', { text: message, emotion });
     },
 
     async close(): Promise<void> {

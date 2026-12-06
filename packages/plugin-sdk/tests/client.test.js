@@ -17,9 +17,11 @@ test('uses the preview adapter outside YRChat', async () => {
   });
 
   assert.deepEqual(await client.invoke('start', { round: 1 }), { ok: true });
+  await client.publishMessage('这局我可不会输。', '得意');
   await client.close();
   assert.deepEqual(calls, [
     { operation: 'start', payload: { round: 1 } },
+    { operation: 'publish_dialog_message', payload: { text: '这局我可不会输。', emotion: '得意' } },
     { operation: 'close' },
   ]);
 });
@@ -30,6 +32,7 @@ test('rejects invalid identifiers and empty operations', async () => {
     fallback: { async invoke() {}, async close() {} },
   });
   await assert.rejects(client.invoke('  '), /must not be empty/);
+  await assert.rejects(client.publishMessage('   '), /must not be empty/);
 });
 
 test('fails clearly when no host or preview adapter exists', async () => {

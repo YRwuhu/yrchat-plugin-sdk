@@ -40,6 +40,7 @@ export const manifestSchema = {
         ai_chat: { type: 'boolean', default: false },
         ai_vision: { type: 'boolean', default: false },
         character_context: { type: 'boolean', default: false },
+        dialog_message: { type: 'boolean', default: false },
         network: { type: 'array', items: { type: 'string', minLength: 1 }, uniqueItems: true, default: [] },
       },
     },
