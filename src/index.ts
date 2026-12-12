@@ -14,6 +14,11 @@ interface ManifestValidator {
   errors?: unknown;
 }
 
+interface AjvError {
+  instancePath?: string;
+  message?: string;
+}
+
 interface AjvInstance {
   compile(schema: object): ManifestValidator;
 }
@@ -22,6 +27,7 @@ type AjvConstructor = new (options: { allErrors: boolean }) => AjvInstance;
 
 const ajvModule = require('ajv/dist/2020.js') as AjvConstructor & { default?: AjvConstructor };
 const Ajv2020 = ajvModule.default ?? ajvModule;
+const validateManifestSchema = new Ajv2020({ allErrors: true }).compile(manifestSchema);
 
 export interface YrchatPluginOptions {
   manifest?: string;
@@ -123,11 +129,20 @@ function safeProjectPath(root: string, candidate: string, label: string): string
   return resolved;
 }
 
+function formatSchemaErrors(errors: unknown): string {
+  const list = Array.isArray(errors) ? (errors as AjvError[]) : [];
+  if (list.length === 0) return '  - unknown schema error';
+  return list
+    .map((error) => `  - ${error.instancePath || '/'} ${error.message ?? 'is invalid'}`)
+    .join('\n');
+}
+
 export async function validateManifest(path: string): Promise<PluginManifest> {
   const manifest: unknown = JSON.parse(await readFile(path, 'utf8'));
-  const validate = new Ajv2020({ allErrors: true }).compile(manifestSchema);
-  if (!validate(manifest)) {
-    throw new Error(`Invalid YRChat plugin manifest: ${JSON.stringify(validate.errors)}`);
+  if (!validateManifestSchema(manifest)) {
+    throw new Error(
+      `Invalid YRChat plugin manifest at ${path}:\n${formatSchemaErrors(validateManifestSchema.errors)}`,
+    );
   }
   return manifest as PluginManifest;
 }
@@ -136,6 +151,14 @@ export default function yrchatPlugin(options: YrchatPluginOptions = {}): Plugin 
   let root = process.cwd();
   let command: ConfigEnv['command'] = 'serve';
   const buildDirectoryName = options.buildDir ?? '.yrplugin-build';
+  const manifests = new Map<string, PluginManifest>();
+  const loadManifest = async (path: string): Promise<PluginManifest> => {
+    const cached = manifests.get(path);
+    if (cached) return cached;
+    const manifest = await validateManifest(path);
+    manifests.set(path, manifest);
+    return manifest;
+  };
   return {
     name: 'yrchat-plugin',
     enforce: 'pre',
@@ -143,10 +166,9 @@ export default function yrchatPlugin(options: YrchatPluginOptions = {}): Plugin 
       root = resolve(config.root ?? process.cwd());
       command = environment.command;
       const manifestPath = safeProjectPath(root, options.manifest ?? 'manifest.json', 'manifest');
-      await validateManifest(manifestPath);
+      const manifest = await loadManifest(manifestPath);
       if (command !== 'build') return undefined;
       const buildRoot = safeProjectPath(root, buildDirectoryName, 'buildDir');
-      const manifest = await validateManifest(manifestPath);
       const reactExternal = manifest.runtime?.frontend === 'yrchat-react@1'
         ? ['react', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'react-dom', 'react-dom/client']
         : [];
@@ -164,7 +186,7 @@ export default function yrchatPlugin(options: YrchatPluginOptions = {}): Plugin 
       const cratePath = safeProjectPath(root, options.crate ?? 'src-plugin/Cargo.toml', 'crate');
       const buildRoot = safeProjectPath(root, buildDirectoryName, 'buildDir');
       const outputRoot = safeProjectPath(root, options.outputDir ?? 'dist', 'outputDir');
-      const manifest = await validateManifest(manifestPath);
+      const manifest = await loadManifest(manifestPath);
       if (manifest.runtime?.frontend === 'yrchat-react@1') await assertExternalReact(buildRoot);
       const metadata = await cargoMetadata(cratePath, root);
       const cratePackage = metadata.packages.find(
@@ -191,8 +213,9 @@ export default function yrchatPlugin(options: YrchatPluginOptions = {}): Plugin 
       await writeFile(join(buildRoot, manifest.entry), wasm);
       await mkdir(outputRoot, { recursive: true });
       const output = join(outputRoot, `${manifest.id}-${manifest.version}.yrplugin`);
-      await writeFile(output, zipSync(await collectFiles(buildRoot), { level: 9 }));
-      console.info(`Created ${output}`);
+      const archive = zipSync(await collectFiles(buildRoot), { level: 9 });
+      await writeFile(output, archive);
+      console.info(`Created ${output} (${(archive.byteLength / 1024).toFixed(1)} KB)`);
     },
   };
 }

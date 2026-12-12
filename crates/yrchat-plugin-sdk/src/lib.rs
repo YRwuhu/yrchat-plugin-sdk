@@ -1,4 +1,9 @@
 //! Typed Component Model runtime and generated WIT exports for YRChat plugins.
+//!
+//! `export_plugin!` keeps the guest runtime in a `OnceLock<Mutex<Runtime<_>>>` instead of a
+//! `static mut`, so plugin state is only ever reached through safe code. A mutex is enough on
+//! `wasm32-wasip2`: the guest component is single-threaded, so no second thread can contend for
+//! the lock, and the guard is never held across a host call.
 
 use std::collections::BTreeMap;
 
@@ -56,6 +61,32 @@ impl<C> PluginResponse<C> {
         Self::effect(HostRequest::CharacterEmotion(request), continuation)
     }
 
+    pub fn network(request: NetworkRequest, continuation: C) -> Self {
+        Self::effect(HostRequest::Network(request), continuation)
+    }
+
+    pub fn private_storage_get(key: impl Into<String>, continuation: C) -> Self {
+        Self::effect(HostRequest::PrivateStorageGet(key.into()), continuation)
+    }
+
+    pub fn private_storage_set(
+        key: impl Into<String>,
+        value: impl Into<Vec<u8>>,
+        continuation: C,
+    ) -> Self {
+        Self::effect(
+            HostRequest::PrivateStorageSet((key.into(), value.into())),
+            continuation,
+        )
+    }
+
+    pub fn provider(name: impl Into<String>, payload: impl Into<Vec<u8>>, continuation: C) -> Self {
+        Self::effect(
+            HostRequest::Provider((name.into(), payload.into())),
+            continuation,
+        )
+    }
+
     pub fn error(message: impl Into<String>) -> Self {
         Self::Error(message.into())
     }
@@ -78,6 +109,24 @@ pub struct PluginHostResult {
     pub ok: bool,
     pub value: Value,
     pub error: String,
+}
+
+impl PluginHostResult {
+    pub fn ok(value: impl Into<Value>) -> Self {
+        Self {
+            ok: true,
+            value: value.into(),
+            error: String::new(),
+        }
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            value: Value::Null,
+            error: message.into(),
+        }
+    }
 }
 
 pub struct Runtime<P: Plugin> {
@@ -165,10 +214,13 @@ macro_rules! export_plugin {
     ($plugin:ty) => {
         struct YrchatGuest;
 
-        static mut YRCHAT_PLUGIN_RUNTIME: Option<$crate::Runtime<$plugin>> = None;
-
-        fn yrchat_plugin_runtime() -> &'static mut $crate::Runtime<$plugin> {
-            unsafe { YRCHAT_PLUGIN_RUNTIME.get_or_insert_with($crate::Runtime::default) }
+        fn yrchat_plugin_runtime() -> ::std::sync::MutexGuard<'static, $crate::Runtime<$plugin>> {
+            static RUNTIME: ::std::sync::OnceLock<::std::sync::Mutex<$crate::Runtime<$plugin>>> =
+                ::std::sync::OnceLock::new();
+            RUNTIME
+                .get_or_init(|| ::std::sync::Mutex::new($crate::Runtime::default()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
         impl $crate::Guest for YrchatGuest {
@@ -183,4 +235,114 @@ macro_rules! export_plugin {
 
         $crate::export!(YrchatGuest);
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct Counter;
+
+    impl Plugin for Counter {
+        type Continuation = u64;
+
+        fn handle(&mut self, operation: &str, payload: Value) -> PluginResponse<u64> {
+            match operation {
+                "complete" => PluginResponse::complete(json!({ "payload": payload })),
+                "effect" => PluginResponse::ai_chat(
+                    AiChatRequest {
+                        system: "system".to_string(),
+                        user: "user".to_string(),
+                        use_character: false,
+                    },
+                    7,
+                ),
+                other => PluginResponse::error(format!("Unknown operation: {other}")),
+            }
+        }
+
+        fn resume(&mut self, continuation: u64, result: PluginHostResult) -> PluginResponse<u64> {
+            PluginResponse::complete(json!({
+                "continuation": continuation,
+                "ok": result.ok,
+                "value": result.value,
+            }))
+        }
+    }
+
+    fn invocation(operation: &str, payload: &Value) -> Invocation {
+        Invocation {
+            operation: operation.to_string(),
+            payload: to_cbor(payload).expect("payload encodes as CBOR"),
+        }
+    }
+
+    fn effect_id(response: Response) -> u64 {
+        match response {
+            Response::Effect(effect) => effect.id,
+            Response::Complete(_) | Response::Error(_) => panic!("expected an effect response"),
+        }
+    }
+
+    #[test]
+    fn completes_invocations_and_resumed_effects() {
+        let mut runtime = Runtime::<Counter>::default();
+        let response = runtime.invoke(invocation("complete", &json!({ "round": 1 })));
+        let Response::Complete(bytes) = response else {
+            panic!("expected a complete response");
+        };
+        let value: Value = from_cbor(&bytes).expect("response decodes as CBOR");
+        assert_eq!(value, json!({ "payload": { "round": 1 } }));
+
+        let response = runtime.invoke(invocation("effect", &json!({})));
+        let id = effect_id(response);
+        let response = runtime.resume(
+            id,
+            HostResult::Ok(to_cbor(&json!({ "answer": 42 })).unwrap()),
+        );
+        let Response::Complete(bytes) = response else {
+            panic!("expected a complete response");
+        };
+        let value: Value = from_cbor(&bytes).expect("response decodes as CBOR");
+        assert_eq!(
+            value,
+            json!({ "continuation": 7, "ok": true, "value": { "answer": 42 } })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_cbor_payloads() {
+        let mut runtime = Runtime::<Counter>::default();
+        let response = runtime.invoke(Invocation {
+            operation: "complete".to_string(),
+            payload: vec![0xff],
+        });
+        assert!(matches!(response, Response::Error(_)));
+    }
+
+    #[test]
+    fn rejects_unknown_effect_ids() {
+        let mut runtime = Runtime::<Counter>::default();
+        let response = runtime.resume(42, HostResult::Error("boom".to_string()));
+        assert!(matches!(response, Response::Error(_)));
+    }
+
+    #[test]
+    fn round_trips_cbor_values() {
+        let value = json!({ "name": "yrchat", "rounds": [1, 2, 3], "done": false });
+        let bytes = to_cbor(&value).expect("value encodes as CBOR");
+        let decoded: Value = from_cbor(&bytes).expect("value decodes as CBOR");
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn assigns_unique_increasing_effect_ids() {
+        let mut runtime = Runtime::<Counter>::default();
+        let first = effect_id(runtime.invoke(invocation("effect", &json!({}))));
+        let second = effect_id(runtime.invoke(invocation("effect", &json!({}))));
+        assert_ne!(first, second);
+        assert_eq!(second, first + 1);
+    }
 }
